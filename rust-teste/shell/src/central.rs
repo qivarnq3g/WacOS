@@ -3348,6 +3348,8 @@ fn run_extra(id: &str) {
 fn hide_now() {
     let cs = c();
     cs.closing = false;
+    cs.detail = None;
+    cs.editing = false;
     unsafe {
         let _ = ShowWindow(cs.wnd, SW_HIDE);
         let _ = ShowWindow(cs.back, SW_HIDE);
@@ -3360,12 +3362,10 @@ fn close() {
         return;
     }
     if cs.editing {
-        cs.editing = false;
         gal_hide();
     }
     cs.open = false;
-    cs.detail = None; // da próxima vez abre na grade
-    menubar::sound_changed(false); // a cápsula do ícone da barra sai
+    menubar::sound_changed(false);
     cs.closed_at = unsafe { GetTickCount() };
     cs.drag = None;
     unsafe {
@@ -3733,7 +3733,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             return LRESULT(0);
         }
         WM_CC_UPDATE => {
-            if w.0 == 1 && cs.detail.is_some() {
+            if w.0 == 1 && cs.open && cs.detail.is_some() {
                 pega_detail();
                 place();
             }
@@ -3764,6 +3764,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
+            if !cs.open {
+                return LRESULT(0);
+            }
             if tahoe() && !cs.editing {
                 cs.press = lp_pt(h, l);
                 cs.press_at = anim::now();
@@ -3826,7 +3829,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
-            // rolar em cima do painel muda o volume
+            if !cs.open {
+                return LRESULT(0);
+            }
             let v = with_st(|s| s.volume);
             let dz = ((w.0 >> 16) as u16 as i16) as f32 / 120.0;
             set_volume(v + dz * 0.04);
@@ -3841,6 +3846,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             }
             if m == WM_SYSKEYDOWN {
                 return DefWindowProcW(h, m, w, l);
+            }
+            if !cs.open {
+                return LRESULT(0);
             }
             if w.0 == VK_ESCAPE.0 as usize {
                 if cs.editing {
@@ -4086,6 +4094,8 @@ pub fn toggle() {
     cs.open = true;
     menubar::sound_changed(false);
     cs.closing = false;
+    cs.detail = None;
+    cs.editing = false;
     cs.open_at = anim::now();
     place();
     paint();
@@ -4199,5 +4209,26 @@ mod testes_brilho {
         bright_fila(100, |x| v.push(x));
         t.join().unwrap();
         assert!(v.len() <= 20 && v.last() == Some(&1.0), "{v:?}");
+    }
+
+    #[test]
+    fn close_keeps_detail_visible_during_fade_and_clears_on_hide() {
+        let cs = c();
+        cs.wnd = HWND::default();
+        cs.back = HWND::default();
+        cs.open = true;
+        cs.closing = false;
+        cs.detail = Some(Det::Bt);
+        cs.editing = false;
+
+        close();
+        assert!(!c().open);
+        assert!(c().closing);
+        assert!(c().detail == Some(Det::Bt));
+
+        hide_now();
+        assert!(!c().closing);
+        assert!(c().detail.is_none());
+        assert!(!c().editing);
     }
 }
