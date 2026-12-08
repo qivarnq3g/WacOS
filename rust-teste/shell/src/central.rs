@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use comum::ctxmenu::{self, Item as MItem};
@@ -63,6 +63,13 @@ const WM_CC_FRAME: u32 = WM_APP + 70;
 const WM_CC_UPDATE: u32 = WM_APP + 71;
 const WM_VEIL_CLICK: u32 = WM_APP + 72;
 const T_POLL: usize = 1;
+const T_BT_CHANGE: usize = 2;
+const BT_POLL_OPEN_MS: u64 = 3000;
+const BT_CHANGE_DEBOUNCE_MS: u32 = 350;
+const BT_CHANGE_CONFIRM_MS: u32 = 1500;
+const DBT_DEVNODES_CHANGED: usize = 0x0007;
+const DBT_DEVICEARRIVAL: usize = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 // Tahoe (guia macOS26-Theme-Reference, seção 40): 4 colunas de 64 com 12 entre elas
 const T_W: f32 = 308.0;
 const T_M: f32 = 8.0;
@@ -1202,13 +1209,39 @@ fn read_fast_agora() {
     }
     let focus = !toasts_do_windows_ligados();
     let air = reg_dw(CDP, "NearShareChannelUserAuthzPolicy", 0) as i32;
+    let mut radio_live: [Option<i32>; 2] = [None, None];
+    if !shell::foto() {
+        let rs = RADIOS.lock().unwrap().clone();
+        for (k, r) in rs.into_iter().enumerate() {
+            if RADIO_BUSY[k].load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Some(r) = r {
+                if let Ok(state) = r.State() {
+                    radio_live[k] = Some((state == RadioState::On) as i32);
+                }
+            }
+        }
+    }
+    let mut bt_turned_on = false;
     with_st(|st| {
         st.ssid = s;
         st.volume = vol;
         st.mute = mute;
         st.focus = focus;
         st.airdrop = air;
+        for (k, v) in radio_live.into_iter().enumerate() {
+            if let Some(v) = v {
+                if k == 1 && st.radio[1] != 1 && v == 1 {
+                    bt_turned_on = true;
+                }
+                st.radio[k] = v;
+            }
+        }
     });
+    if bt_turned_on {
+        notify_bluetooth_change();
+    }
 }
 static FAST_PEDIDOS: AtomicI32 = AtomicI32::new(0);
 /// leituras rápidas: ao abrir e a cada segundo; fora da interface, uma de cada vez
@@ -1237,6 +1270,8 @@ fn read_fast() {
     });
 }
 static RADIOS: Mutex<[Option<Radio>; 2]> = Mutex::new([None, None]);
+static RADIO_BUSY: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static CC_WND: AtomicIsize = AtomicIsize::new(0);
 /// Wi-Fi/Bluetooth ligados ou não (Windows.Devices.Radios)
 fn load_radios(w: isize) {
     let r = (|| -> Result<()> {
@@ -1289,6 +1324,7 @@ fn set_radio(k: usize, on: bool) {
         return;
     }
     let w = c().wnd.0 as isize;
+    RADIO_BUSY[k].store(true, Ordering::SeqCst);
     std::thread::spawn(move || {
         let ci = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if RADIOS.lock().unwrap()[k].is_none() {
@@ -1305,6 +1341,7 @@ fn set_radio(k: usize, on: bool) {
                 with_st(|s| s.radio[k] = actual as i32);
             }
         }
+        RADIO_BUSY[k].store(false, Ordering::SeqCst);
         if ci.is_ok() {
             unsafe { CoUninitialize() };
         }
@@ -1986,10 +2023,69 @@ pub struct BtDevice {
     /// -1: sem leitura
     pub battery: i32,
 }
-static BT_LOADING: AtomicBool = AtomicBool::new(false);
+static BT_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static BT_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BT_RADIO_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BT_SCAN_LOCK: Mutex<()> = Mutex::new(());
+static BT_REQ: Mutex<BtRefreshQueue> = Mutex::new(BtRefreshQueue::new());
+static BT_CHANGE_FOLLOWUP: AtomicBool = AtomicBool::new(false);
+fn bt_loading() -> bool {
+    BT_ACTIVE.load(Ordering::Relaxed) > 0
+}
+fn should_poll_bt(detail: Option<Det>, radio_bt: i32, now: u64, last_read: u64) -> bool {
+    radio_bt == 1
+        && (detail.is_none() || detail == Some(Det::Bt))
+        && (last_read == 0 || now.saturating_sub(last_read) >= BT_POLL_OPEN_MS)
+}
+fn is_bt_device_change_event(wparam: usize) -> bool {
+    matches!(wparam, DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE)
+}
+struct BtRefreshQueue {
+    running: bool,
+    pending: bool,
+}
+impl BtRefreshQueue {
+    const fn new() -> Self {
+        Self { running: false, pending: false }
+    }
+    fn begin_or_queue(&mut self) -> bool {
+        if self.running {
+            self.pending = true;
+            return false;
+        }
+        self.running = true;
+        self.pending = false;
+        true
+    }
+    fn finish_or_continue(&mut self) -> bool {
+        if self.pending {
+            self.pending = false;
+            return true;
+        }
+        self.running = false;
+        false
+    }
+}
+fn schedule_bt_change(h: HWND) {
+    if h.0.is_null() || shell::foto() {
+        return;
+    }
+    BT_CHANGE_FOLLOWUP.store(true, Ordering::Relaxed);
+    unsafe {
+        let _ = SetTimer(h, T_BT_CHANGE, BT_CHANGE_DEBOUNCE_MS, None);
+    }
+}
+pub fn notify_bluetooth_change() {
+    if shell::foto() {
+        return;
+    }
+    let w = CC_WND.load(Ordering::Relaxed);
+    if w != 0 && with_st(|s| s.radio[1] == 1) {
+        unsafe {
+            let _ = PostMessageW(HWND(w as *mut c_void), WM_CC_UPDATE, WPARAM(3), LPARAM(0));
+        }
+    }
+}
 fn bt_subtitle(radio_state: i32, bts: &[BtDevice]) -> String {
     match radio_state {
         1 => {
@@ -2006,11 +2102,13 @@ fn bt_subtitle(radio_state: i32, bts: &[BtDevice]) -> String {
     }
 }
 fn refresh_bt_sync(w: isize) {
-    let _lock = BT_SCAN_LOCK.lock().unwrap();
-    BT_LOADING.store(true, Ordering::Relaxed);
-    BT_READ_AT.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
-    load_detail_agora(Det::Bt);
-    BT_LOADING.store(false, Ordering::Relaxed);
+    BT_ACTIVE.fetch_add(1, Ordering::Relaxed);
+    {
+        let _lock = BT_SCAN_LOCK.lock().unwrap();
+        BT_READ_AT.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+        load_detail_agora(Det::Bt);
+    }
+    BT_ACTIVE.fetch_sub(1, Ordering::Relaxed);
     if w != 0 {
         unsafe {
             let _ = PostMessageW(HWND(w as *mut c_void), WM_CC_UPDATE, WPARAM(1), LPARAM(0));
@@ -2027,7 +2125,7 @@ fn refresh_bt_after_radio(w: isize, on: bool) {
         if !on {
             return;
         }
-        for delay_ms in [1500u64, 2500u64] {
+        for delay_ms in [1500u64, 2500u64, 3000u64] {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             if BT_RADIO_GEN.load(Ordering::Relaxed) != gen || with_st(|s| s.radio[1] != 1) {
                 return;
@@ -2053,6 +2151,7 @@ fn toggle_bt_device(dev: BtDevice) {
         let ci = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let mut turned_on = false;
         if with_st(|s| s.radio[1] == 0) {
+            RADIO_BUSY[1].store(true, Ordering::SeqCst);
             if RADIOS.lock().unwrap()[1].is_none() {
                 load_radios(w);
             }
@@ -2065,6 +2164,7 @@ fn toggle_bt_device(dev: BtDevice) {
                     with_st(|s| s.radio[1] = turned_on as i32);
                 }
             }
+            RADIO_BUSY[1].store(false, Ordering::SeqCst);
             if turned_on {
                 for _ in 0..12 {
                     if comum::btaudio::has_audio_filters(dev.address) {
@@ -2304,7 +2404,7 @@ fn load_detail_agora(kind: Det) {
             let mut di = BLUETOOTH_DEVICE_INFO { dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
             if let Ok(f) = BluetoothFindFirstDevice(&sp, &mut di) {
                 loop {
-                    if di.fRemembered.as_bool() || di.fAuthenticated.as_bool() {
+                    if di.fConnected.as_bool() || di.fRemembered.as_bool() || di.fAuthenticated.as_bool() {
                         r.push(BtDevice { address: di.Address.Anonymous.ullLong, name: from_w(&di.szName), connected: di.fConnected.as_bool(), battery: -1 });
                     }
                     di.dwSize = std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32;
@@ -2324,30 +2424,40 @@ fn load_detail_agora(kind: Det) {
     }
 }
 fn load_detail(kind: Det) {
-    let carregando: &'static AtomicBool = if kind == Det::Bt { &BT_LOADING } else { &DET_LOADING };
     if kind == Det::Bt {
-        if BT_LOADING.swap(true, Ordering::Relaxed) {
+        if shell::foto() {
+            BT_ACTIVE.fetch_add(1, Ordering::Relaxed);
+            BT_READ_AT.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+            load_detail_agora(Det::Bt);
+            BT_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+            pega_detail();
             return;
         }
-        BT_READ_AT.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
-    } else {
-        DET_LOADING.store(true, Ordering::Relaxed);
+        if !BT_REQ.lock().unwrap().begin_or_queue() {
+            return;
+        }
+        let w = c().wnd.0 as isize;
+        std::thread::spawn(move || {
+            loop {
+                refresh_bt_sync(w);
+                if !BT_REQ.lock().unwrap().finish_or_continue() {
+                    break;
+                }
+            }
+        });
+        return;
     }
+    DET_LOADING.store(true, Ordering::Relaxed);
     if shell::foto() {
         load_detail_agora(kind);
-        carregando.store(false, Ordering::Relaxed);
+        DET_LOADING.store(false, Ordering::Relaxed);
         pega_detail();
         return;
     }
     let w = c().wnd.0 as isize;
     std::thread::spawn(move || {
-        if kind == Det::Bt {
-            let _lock = BT_SCAN_LOCK.lock().unwrap();
-            load_detail_agora(kind);
-        } else {
-            load_detail_agora(kind);
-        }
-        carregando.store(false, Ordering::Relaxed);
+        load_detail_agora(kind);
+        DET_LOADING.store(false, Ordering::Relaxed);
         unsafe {
             let _ = PostMessageW(HWND(w as *mut c_void), WM_CC_UPDATE, WPARAM(1), LPARAM(0));
         }
@@ -2754,7 +2864,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 sw(st.radio[1] == 1);
                 head(&tr("Dispositivos"), &mut y);
                 if bts.is_empty() {
-                    text(dc, &br, &tr(if BT_LOADING.load(Ordering::Relaxed) { "Procurando…" } else { "Nenhum dispositivo" }), rf(l_, y, r_, y + DET_ROW), &tf_row, white2);
+                    text(dc, &br, &tr(if bt_loading() { "Procurando…" } else { "Nenhum dispositivo" }), rf(l_, y, r_, y + DET_ROW), &tf_row, white2);
                     y += DET_ROW;
                 }
                 let busy = BT_BUSY.load(Ordering::Relaxed);
@@ -3879,14 +3989,25 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
         WM_CC_UPDATE => {
             if w.0 == 1 {
                 pega_detail();
-                if cs.detail.is_some() {
+                if cs.open && cs.detail.is_some() {
                     place();
                 }
             } else if w.0 == 2 {
                 open_settings("bluetooth");
                 return LRESULT(0);
+            } else if w.0 == 3 {
+                if with_st(|s| s.radio[1] == 1) {
+                    schedule_bt_change(h);
+                }
+                return LRESULT(0);
             }
             paint();
+            return LRESULT(0);
+        }
+        WM_DEVICECHANGE => {
+            if is_bt_device_change_event(w.0) && with_st(|s| s.radio[1] == 1) {
+                schedule_bt_change(h);
+            }
             return LRESULT(0);
         }
         WM_VEIL_CLICK => {
@@ -3894,8 +4015,20 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             return LRESULT(0);
         }
         WM_TIMER => {
+            if w.0 == T_BT_CHANGE {
+                let _ = KillTimer(h, T_BT_CHANGE);
+                if with_st(|s| s.radio[1] == 1) {
+                    load_detail(Det::Bt);
+                    if BT_CHANGE_FOLLOWUP.swap(false, Ordering::Relaxed) {
+                        let _ = SetTimer(h, T_BT_CHANGE, BT_CHANGE_CONFIRM_MS, None);
+                    }
+                } else {
+                    BT_CHANGE_FOLLOWUP.store(false, Ordering::Relaxed);
+                }
+                return LRESULT(0);
+            }
             if w.0 == T_POLL && cs.open && cs.drag.is_none() {
-                if cs.detail == Some(Det::Bt) && unsafe { GetTickCount64() }.saturating_sub(BT_READ_AT.load(Ordering::Relaxed)) >= 10000 {
+                if should_poll_bt(cs.detail, with_st(|s| s.radio[1]), unsafe { GetTickCount64() }, BT_READ_AT.load(Ordering::Relaxed)) {
                     load_detail(Det::Bt);
                 }
                 read_fast();
@@ -4068,6 +4201,7 @@ pub fn create(hi: HINSTANCE) -> bool {
     cs.s.hwnd = cs.wnd;
     formats();
     let w = cs.wnd.0 as isize;
+    CC_WND.store(w, Ordering::Relaxed);
     std::thread::spawn(move || {
         let ci = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         load_radios(w);
@@ -4220,7 +4354,7 @@ pub fn toggle() {
     }
     pega_detail();
     if with_st(|s| s.radio[1] == 1) {
-        refresh_bluetooth_batteries();
+        load_detail(Det::Bt);
     }
     read_fast();
     read_media();
@@ -4378,5 +4512,40 @@ mod testes_brilho {
             BtDevice { address: 2, name: "Wireless Mouse".into(), connected: true, battery: 50 },
         ];
         assert_eq!(bt_subtitle(1, &two), "Studio Headphones +1");
+    }
+
+    #[test]
+    fn bluetooth_poll_runs_on_main_grid_and_detail_after_short_interval() {
+        assert!(!should_poll_bt(None, 0, 10_000, 0));
+        assert!(!should_poll_bt(None, -1, 10_000, 0));
+        assert!(should_poll_bt(None, 1, 500, 0));
+        assert!(!should_poll_bt(None, 1, 2_000, 1_000));
+        assert!(should_poll_bt(None, 1, 4_000, 1_000));
+        assert!(should_poll_bt(Some(Det::Bt), 1, 4_000, 1_000));
+        assert!(!should_poll_bt(Some(Det::Wifi), 1, 20_000, 1_000));
+        assert!(!should_poll_bt(Some(Det::Som), 1, 20_000, 1_000));
+    }
+
+    #[test]
+    fn bluetooth_refresh_queue_coalesces_concurrent_requests() {
+        let mut q = BtRefreshQueue::new();
+        assert!(q.begin_or_queue());
+        // Multiple requests while a scan is in flight coalesce into one follow-up pass.
+        assert!(!q.begin_or_queue());
+        assert!(!q.begin_or_queue());
+        assert!(q.finish_or_continue());
+        assert!(!q.finish_or_continue());
+        // After finishing, a fresh request starts a new worker.
+        assert!(q.begin_or_queue());
+        assert!(!q.finish_or_continue());
+    }
+
+    #[test]
+    fn bluetooth_device_change_matches_pnp_events() {
+        assert!(is_bt_device_change_event(0x0007));
+        assert!(is_bt_device_change_event(0x8000));
+        assert!(is_bt_device_change_event(0x8004));
+        assert!(!is_bt_device_change_event(0));
+        assert!(!is_bt_device_change_event(0x0017));
     }
 }

@@ -342,17 +342,21 @@ impl Endpoints::IAudioEndpointVolumeCallback_Impl for VolCb_Impl {
 }
 impl IMMNotificationClient_Impl for VolCb_Impl {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        central::notify_bluetooth_change();
         Ok(())
     }
     fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        central::notify_bluetooth_change();
         Ok(())
     }
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        central::notify_bluetooth_change();
         Ok(())
     }
     fn OnDefaultDeviceChanged(&self, f: EDataFlow, r: ERole, _: &PCWSTR) -> Result<()> {
         if f == eRender && r == eConsole {
             posta_vol_fora(1); // outra saída: registra de novo
+            central::notify_bluetooth_change();
         }
         Ok(())
     }
