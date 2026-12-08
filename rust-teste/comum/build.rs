@@ -102,9 +102,11 @@ fn main() {
     for l in LINGUAS {
         let p = raiz.join(format!("idioma_{l}.inc"));
         println!("cargo:rerun-if-changed={}", p.display());
-        let t = std::fs::read_to_string(&p).unwrap();
-        let t = t.trim_start_matches('\u{feff}');
-        let mut v = pares(t);
+        let mut v = match std::fs::read_to_string(&p) {
+            Ok(t) => pares(t.trim_start_matches('\u{feff}')),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => panic!("failed to read {}: {e}", p.display()),
+        };
         // complemento: traduções que entraram no main do C++ depois do ponto do porte (rust-teste/comum/idioma)
         // e os arquivos de cada assunto (ajustes-windows_<l>.inc: o Configurações do Windows no Ajustes), à parte para
         // várias sessões não mexerem no mesmo arquivo
@@ -118,6 +120,7 @@ fn main() {
                 v.extend(novos);
             }
         }
+        assert!(!v.is_empty(), "no translation entries found for locale '{l}'");
         writeln!(gen, "pub static T_{}: &[(&str, &str)] = &[", l.to_uppercase()).unwrap();
         for (a, b) in v {
             writeln!(gen, "    ({a:?}, {b:?}),").unwrap();
