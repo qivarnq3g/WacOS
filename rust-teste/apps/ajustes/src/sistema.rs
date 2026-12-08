@@ -376,29 +376,68 @@ pub fn radio_state(r: usize) -> i32 {
     }
     RSTATE[r].load(Ordering::Relaxed)
 }
-pub fn set_radio(which: usize, on: bool) {
-    RSTATE[which].store(on as i32, Ordering::Relaxed); // a chave já muda; o evento confirma
+static BT_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BT_RADIO_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn bt_busy() -> u64 {
+    BT_BUSY.load(Ordering::Relaxed)
+}
+pub fn bt_toggle_audio(address: u64, connect: bool) {
+    if address == 0 || crate::modo_foto() {
+        return;
+    }
+    if BT_BUSY.compare_exchange(0, address, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    crate::rebuild();
     std::thread::spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let timeout = if connect { 8000 } else { 5000 };
+        let _ = comum::btaudio::toggle_and_wait(address, connect, timeout);
+        BT_BUSY.store(0, Ordering::SeqCst);
+        crate::rebuild();
+    });
+}
+pub fn set_radio(which: usize, on: bool) {
+    RSTATE[which].store(on as i32, Ordering::Relaxed);
+    let gen = if which == RADIO_BT { BT_RADIO_GEN.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+    std::thread::spawn(move || {
+        let ci = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if RADIOS.lock().unwrap()[which].is_none() {
+            radios_load();
         }
-        let Some(r) = RADIOS.lock().unwrap()[which].clone() else { return };
-        if let Ok(op) = r.SetStateAsync(if on { wdr::RadioState::On } else { wdr::RadioState::Off }) {
-            let _ = op.get();
+        let mut actual = on;
+        if let Some(r) = RADIOS.lock().unwrap()[which].clone() {
+            if let Ok(op) = r.SetStateAsync(if on { wdr::RadioState::On } else { wdr::RadioState::Off }) {
+                let _ = op.get();
+            }
+            if let Ok(s) = r.State() {
+                actual = s == wdr::RadioState::On;
+                RSTATE[which].store(actual as i32, Ordering::Relaxed);
+            }
         }
-        if let Ok(s) = r.State() {
-            RSTATE[which].store((s == wdr::RadioState::On) as i32, Ordering::Relaxed);
+        if ci.is_ok() {
+            unsafe { CoUninitialize() };
         }
         crate::rebuild();
+        if which == RADIO_BT && actual {
+            for delay_ms in [1500u64, 2500u64] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if BT_RADIO_GEN.load(Ordering::Relaxed) != gen || RSTATE[RADIO_BT].load(Ordering::Relaxed) != 1 {
+                    return;
+                }
+                crate::rebuild();
+            }
+        }
     });
 }
 
 // ================= Bluetooth
 #[derive(Clone)]
 pub struct BtDev {
+    pub address: u64,
     pub name: String,
     pub connected: bool,
     pub cls: u32,
+    pub audio: bool,
 }
 pub fn bluetooth_devices() -> Vec<BtDev> {
     let mut r = Vec::new();
@@ -408,7 +447,14 @@ pub fn bluetooth_devices() -> Vec<BtDev> {
         let Ok(f) = BluetoothFindFirstDevice(&sp, &mut di) else { return r };
         loop {
             if di.fRemembered.as_bool() || di.fAuthenticated.as_bool() {
-                r.push(BtDev { name: from_w(&di.szName), connected: di.fConnected.as_bool(), cls: di.ulClassofDevice });
+                let address = di.Address.Anonymous.ullLong;
+                r.push(BtDev {
+                    address,
+                    name: from_w(&di.szName),
+                    connected: di.fConnected.as_bool(),
+                    cls: di.ulClassofDevice,
+                    audio: comum::btaudio::has_audio_filters(address),
+                });
             }
             di.dwSize = std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32;
             if BluetoothFindNextDevice(f, &mut di).is_err() {
