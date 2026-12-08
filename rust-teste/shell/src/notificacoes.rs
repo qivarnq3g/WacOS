@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -378,6 +378,7 @@ fn worker() {
                     let mut combined = notes.clone();
                     combined.extend(d.avisos.clone());
                     d.data = combined;
+                    DATA_REV.fetch_add(1, Ordering::Relaxed);
                     d.access = access;
                     for (a, p) in &logos {
                         d.logos.insert(a.clone(), p.clone());
@@ -397,6 +398,7 @@ fn worker() {
                 let mut combined = notes;
                 combined.extend(d.avisos.clone());
                 d.data = combined;
+                DATA_REV.fetch_add(1, Ordering::Relaxed);
                 d.access = access;
                 d.logos.extend(logos);
             }
@@ -697,6 +699,7 @@ fn remove_ids(ids: &[u32]) {
             d.to_remove.push(id);
             d.data.retain(|x| x.id != id);
         }
+        DATA_REV.fetch_add(1, Ordering::Relaxed);
     }
     wake();
     rebuild();
@@ -2777,6 +2780,7 @@ fn checar_avisos() {
             let mut d = DADOS.lock().unwrap();
             d.avisos.push(nt.clone());
             d.data.push(nt.clone());
+            DATA_REV.fetch_add(1, Ordering::Relaxed);
         }
         wnd_post(WM_NC_DATA, 0);
         banner_show_note(nt);
@@ -3207,6 +3211,10 @@ pub fn stop() {
     st.toast_moved = false;
 }
 /// as notificações da Central agora (para o badge do Dock)
+static DATA_REV: AtomicU64 = AtomicU64::new(1);
+pub fn revision() -> u64 {
+    DATA_REV.load(Ordering::Relaxed)
+}
 pub fn recentes() -> Vec<Brief> {
     DADOS.lock().unwrap().data.iter().map(|x| Brief { aumid: x.aumid.clone(), app: x.app.clone(), time: x.time }).collect()
 }
@@ -3238,6 +3246,7 @@ pub fn foto(tela_w: f32, tela_h: f32, banner: bool) {
     {
         let mut d = DADOS.lock().unwrap();
         d.data = exemplos();
+        DATA_REV.fetch_add(1, Ordering::Relaxed);
         d.access = 1;
     }
     let y0 = menubar::bar_pt();

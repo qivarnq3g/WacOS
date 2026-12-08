@@ -2249,22 +2249,12 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWACTIVATED | HSHELL_REDRAW => {
                 changed();
                 if w_.0 as u32 & 0x7FFF == HSHELL_REDRAW && w_.0 & 0x8000 != 0 {
-                    // HSHELL_FLASH: app pedindo atenção
-                    let mudou = apps::refresh();
-                    let mut atualizou = false;
-                    // issue #361: o pulo segue "Pular quando chega uma notificação" (pulo_notificacao) e vale uma vez por
-                    // pedido. O app que pisca repete o HSHELL_FLASH até ir para a frente; cada um recomeçava o pulo, e
-                    // enquanto pula a faixa inteira do Dock fica com o mouse
                     if let Some(a) = apps::of_window(HWND(l.0 as *mut _)) {
-                        let agora = GetTickCount();
-                        if shell::setting("pulo_notificacao", "1") == "1" && (a.attention_at == 0 || agora.wrapping_sub(a.attention_at) > 30000) {
+                        let agora = anim::now();
+                        if shell::setting("pulo_notificacao", "1") == "1" && (a.attention_at == 0.0 || agora - a.attention_at > 30000.0) {
                             a.attention_at = agora;
-                            dock::update();
-                            atualizou = true;
+                            dock::start_bounce();
                         }
-                    }
-                    if mudou && !atualizou {
-                        dock::update();
                     }
                 }
             }

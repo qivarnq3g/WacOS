@@ -262,7 +262,7 @@ struct D {
     prev_apps: Vec<(String, bool)>,
     built_once: bool,
     poof: Poof,
-    nudge: HashMap<String, u32>,
+    nudge: HashMap<String, f64>,
     bounce_tail: HashMap<String, (f64, f64, f32)>,
     last_badge: HashMap<String, i32>,
     sb: ui::Surface,
@@ -1444,48 +1444,84 @@ fn mag_integral(u: f32) -> f32 {
     let d = u.abs().min(1.0);
     (d - d * d * d + 0.5 * d * d * d * d).copysign(u)
 }
-/// Next ground-touch landing timestamp so a bounce never cuts off mid-air.
+const HOP_MS: f64 = 620.0;
+const LAUNCH_BOUNCE_MS: f64 = 13.0 * HOP_MS;
+const ATTENTION_BOUNCE_MS: f64 = 3.0 * HOP_MS;
+fn bounce_hop(ms: f64, period: f64) -> f32 {
+    if !ms.is_finite() || ms <= 0.0 || period <= 0.0 {
+        return 0.0;
+    }
+    let u = (ms / period).rem_euclid(1.0) as f32;
+    4.0 * u * (1.0 - u)
+}
 fn bounce_end_of_hop(origin_ms: f64, now_ms: f64, period_ms: f64) -> f64 {
     let hops = ((now_ms - origin_ms).max(0.0) / period_ms).floor() + 1.0;
     origin_ms + hops * period_ms
 }
-/// pulo do Mac: cada salto é uma parábola (sobe freando e desce acelerando)
-fn bounce_offset(a: &App) -> f32 {
-    const HOP_MS: f64 = 620.0;
-    let now = anim::tick();
-    let hop = |ms: f64, period: f32| {
-        let u = (ms / period as f64).rem_euclid(1.0) as f32;
-        4.0 * u * (1.0 - u)
-    };
-    let t = d().tile;
-    if a.launched_at != 0 && now - (a.launched_at as f64) < 8000.0 && shell::setting("animar_abertura", "1") == "1" {
-        let orig = a.launched_at as f64;
-        let end = bounce_end_of_hop(orig, now, HOP_MS);
-        if physics_on() {
-            d().bounce_tail.insert(a.id.clone(), (orig, end, 0.5));
+fn bounce_offset_with(
+    a: &App,
+    now: f64,
+    tile: f32,
+    launch_anim: bool,
+    bounce_tail: &mut HashMap<String, (f64, f64, f32)>,
+    nudge: &mut HashMap<String, f64>,
+) -> f32 {
+    if a.launched_at > 0.0 && launch_anim {
+        let dt = now - a.launched_at;
+        if dt < LAUNCH_BOUNCE_MS {
+            let end = bounce_end_of_hop(a.launched_at, now, HOP_MS).min(a.launched_at + LAUNCH_BOUNCE_MS);
+            bounce_tail.insert(a.id.clone(), (a.launched_at, end, 0.5));
+            return -bounce_hop(dt, HOP_MS) * tile * 0.5;
         }
-        return -hop(now - orig, HOP_MS as f32) * t * 0.5;
     }
-    if a.attention_at != 0 && now - (a.attention_at as f64) < 1860.0 {
-        let orig = a.attention_at as f64;
-        let end = bounce_end_of_hop(orig, now, HOP_MS);
-        if physics_on() {
-            d().bounce_tail.insert(a.id.clone(), (orig, end, 0.65));
+    if a.attention_at > 0.0 {
+        let dt = now - a.attention_at;
+        if dt < ATTENTION_BOUNCE_MS {
+            let end = bounce_end_of_hop(a.attention_at, now, HOP_MS).min(a.attention_at + ATTENTION_BOUNCE_MS);
+            bounce_tail.insert(a.id.clone(), (a.attention_at, end, 0.65));
+            return -bounce_hop(dt, HOP_MS) * tile * 0.65;
         }
-        return -hop(now - orig, HOP_MS as f32) * t * 0.65;
     }
-    if let Some(&(orig, end, amp)) = d().bounce_tail.get(&a.id) {
+    if let Some(&(orig, end, amp)) = bounce_tail.get(&a.id) {
         if now < end {
-            return -hop(now - orig, HOP_MS as f32) * t * amp;
+            return -bounce_hop(now - orig, HOP_MS) * tile * amp;
         }
-        d().bounce_tail.remove(&a.id);
+        bounce_tail.remove(&a.id);
     }
-    if let Some(&n) = d().nudge.get(&a.id) {
-        if now - (n as f64) < HOP_MS {
-            return -hop(now - n as f64, HOP_MS as f32) * t * 0.45;
+    if let Some(&n) = nudge.get(&a.id) {
+        let dt = now - n;
+        if dt < HOP_MS {
+            return -bounce_hop(dt, HOP_MS) * tile * 0.45;
         }
+        nudge.remove(&a.id);
     }
     0.0
+}
+fn bounce_offset(a: &App) -> f32 {
+    let now = anim::now();
+    let tile = d().tile;
+    let launch_anim = shell::setting("animar_abertura", "1") == "1";
+    let st = d();
+    bounce_offset_with(a, now, tile, launch_anim, &mut st.bounce_tail, &mut st.nudge)
+}
+fn bounce_animating_at(
+    apps: &[App],
+    now: f64,
+    launch_anim: bool,
+    bounce_tail: &HashMap<String, (f64, f64, f32)>,
+    nudge: &HashMap<String, f64>,
+) -> bool {
+    for a in apps {
+        if (launch_anim && a.launched_at > 0.0 && now - a.launched_at < LAUNCH_BOUNCE_MS)
+            || (a.attention_at > 0.0 && now - a.attention_at < ATTENTION_BOUNCE_MS)
+        {
+            return true;
+        }
+    }
+    if nudge.values().any(|&t| now - t < HOP_MS) {
+        return true;
+    }
+    bounce_tail.values().any(|&(_, end, _)| now < end)
 }
 /// ocultação inteligente: a janela do app em foco (ou um diálogo dela) cobre a área do Dock à mostra? (issue #38, #64)
 fn window_over_dock() -> bool {
@@ -1590,21 +1626,11 @@ fn want_hidden() -> bool {
     }
     (!d().smart || d().covered) && !near_edge && d().press < 0
 }
-fn animating() -> bool {
-    let now = unsafe { GetTickCount() };
-    for a in apps::list().iter() {
-        if (a.launched_at != 0 && now.wrapping_sub(a.launched_at) < 8000) || (a.attention_at != 0 && now.wrapping_sub(a.attention_at) < 1800) {
-            return true;
-        }
-    }
-    if d().nudge.values().any(|t| now.wrapping_sub(*t) < 640) {
-        return true;
-    }
-    let tick_now = anim::tick();
-    if d().bounce_tail.values().any(|&(_, end, _)| tick_now < end) {
-        return true;
-    }
-    let nw = anim::now();
+fn bounce_animating(nw: f64) -> bool {
+    let launch_anim = shell::setting("animar_abertura", "1") == "1";
+    bounce_animating_at(apps::list(), nw, launch_anim, &d().bounce_tail, &d().nudge)
+}
+fn non_bounce_animating(nw: f64) -> bool {
     if d().ghosts.iter().any(|g| nw - g.t0 < SLOT_MS + 20.0) || d().app_in.values().any(|t| nw - t < SLOT_MS + 20.0) {
         return true;
     }
@@ -1621,6 +1647,10 @@ fn animating() -> bool {
         return true;
     }
     d().dragging || (d().autohide && ((anim::springs_on() && !d().reveal_spring.is_settled()) || (d().hidden && d().reveal > 0.0) || (!d().hidden && d().reveal < 1.0)))
+}
+fn animating() -> bool {
+    let nw = anim::now();
+    bounce_animating(nw) || non_bounce_animating(nw)
 }
 fn label(it: &It) -> String {
     let l = apps::list();
@@ -1838,41 +1868,67 @@ fn now_ft() -> i64 {
         (f.dwHighDateTime as i64) << 32 | f.dwLowDateTime as i64
     }
 }
+struct ToastEntry {
+    app_low: String,
+    aumid_low: String,
+    aumid_id: String,
+    time: i64,
+}
+fn title_badge(title: &str) -> i32 {
+    let b = title.as_bytes();
+    if b.len() < 3 || b[0] != b'(' {
+        return 0;
+    }
+    let Some(e) = b.iter().position(|&c| c == b')') else {
+        return 0;
+    };
+    if e <= 1 || e >= 6 || !b[1..e].iter().all(|c| c.is_ascii_digit()) {
+        return 0;
+    }
+    title[1..e].parse().unwrap_or(0)
+}
+fn cached_toasts() -> &'static [ToastEntry] {
+    static CACHE: Global<(Vec<ToastEntry>, u64)> = Global::new((Vec::new(), 0));
+    let c = CACHE.get();
+    let rev = notificacoes::revision();
+    if c.1 != rev {
+        c.0 = notificacoes::recentes()
+            .into_iter()
+            .map(|n| {
+                let app_low = n.app.to_lowercase();
+                let aumid_low = n.aumid.to_lowercase();
+                let aumid_id = format!("aumid:{aumid_low}");
+                ToastEntry { app_low, aumid_low, aumid_id, time: n.time }
+            })
+            .collect();
+        c.1 = rev;
+    }
+    &c.0
+}
 fn badge_count(a: &App) -> i32 {
     if a.finder {
         return 0;
     }
     let mut title = 0;
     for w in &a.wins {
-        let t: Vec<char> = w.title.chars().collect();
-        if t.len() > 2 && t[0] == '(' {
-            if let Some(e) = t.iter().position(|&c| c == ')') {
-                if e > 1 && e < 6 && t[1..e].iter().all(|c| c.is_ascii_digit()) {
-                    title = title.max(t[1..e].iter().collect::<String>().parse().unwrap_or(0));
-                }
-            }
-        }
+        title = title.max(title_badge(&w.title));
+    }
+    let toasts_list = cached_toasts();
+    if toasts_list.is_empty() {
+        return title;
     }
     let since = d().shell_start.max(d().seen.get(&a.id).copied().unwrap_or(0));
     let name = a.name.to_lowercase();
-    let mut stem = a.exe.rsplit('\\').next().unwrap_or("").to_string();
-    if stem.len() > 4 {
-        stem.truncate(stem.len() - 4);
-    }
-    static CACHE: Global<(Vec<notificacoes::Brief>, u32)> = Global::new((Vec::new(), 0));
-    let c = CACHE.get();
-    let now = unsafe { GetTickCount() };
-    if now.wrapping_sub(c.1) > 300 {
-        c.0 = notificacoes::recentes();
-        c.1 = now;
-    }
-    let toasts = c
-        .0
+    let raw_stem = a.exe.rsplit('\\').next().unwrap_or("");
+    let stem = if raw_stem.len() > 4 { &raw_stem[..raw_stem.len() - 4] } else { raw_stem };
+    let stem_low = if stem.len() >= 4 { stem.to_lowercase() } else { String::new() };
+    let toasts = toasts_list
         .iter()
         .filter(|n| n.time > since)
         .filter(|n| {
-            let (app, au) = (n.app.to_lowercase(), n.aumid.to_lowercase());
-            (!name.is_empty() && app == name) || a.id == format!("aumid:{au}") || (stem.len() >= 4 && (app == stem || au.contains(&stem)))
+            (!name.is_empty() && n.app_low == name)
+                || a.id == n.aumid_id
+                || (!stem_low.is_empty() && (n.app_low == stem_low || n.aumid_low.contains(&stem_low)))
         })
         .count() as i32;
     title.max(toasts)
@@ -1958,13 +2014,42 @@ fn w_str(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 unsafe fn draw_badge(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, ib: RectF, n: i32) {
+    const BASE_FONT: f32 = 24.0;
+    struct BadgeCache {
+        leo: bool,
+        tf: IDWriteTextFormat,
+        widths: HashMap<String, f32>,
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<BadgeCache>> = const { std::cell::RefCell::new(None) };
+    }
     let body = ib.right - ib.left;
     let (cx, cy) = ((ib.left + ib.right) / 2.0, (ib.top + ib.bottom) / 2.0);
-    // medidas da referência do Mac: círculo de ~44% do ícone, passando ~13% da borda à direita e ~10% para cima
     let dd = body * 0.44;
+    let font_sz = (dd * 0.60).max(1.0);
+    let sf = font_sz / BASE_FONT;
     let t = if n > 99 { "99+".to_string() } else { n.to_string() };
-    let tf = ui::format(dd * 0.60, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-    let tw = ui::text_width(&tf, &t);
+    let is_leo = leo();
+    let (tf, tw_base) = CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.as_ref().is_none_or(|c| c.leo != is_leo) {
+            let tf = ui::format(BASE_FONT, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            *guard = Some(BadgeCache { leo: is_leo, tf, widths: HashMap::new() });
+        }
+        let cache = guard.as_mut().unwrap();
+        let tw = if let Some(&w) = cache.widths.get(&t) {
+            w
+        } else {
+            let w = ui::text_width(&cache.tf, &t);
+            if cache.widths.len() < 128 {
+                cache.widths.insert(t.clone(), w);
+            }
+            w
+        };
+        (cache.tf.clone(), tw)
+    });
+    let tw = tw_base * sf;
     let w = dd.max(tw + dd * 0.55);
     let (bx, by) = (cx + body / 2.0 + body * 0.13 - w / 2.0, cy - body / 2.0 - body * 0.10 + dd / 2.0);
     let r = rf(bx - w / 2.0, by - dd / 2.0, bx + w / 2.0, by + dd / 2.0);
@@ -1972,10 +2057,15 @@ unsafe fn draw_badge(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, ib: Rect
     rt.FillRoundedRectangle(&comum::rr(rf(r.left, r.top + dd * 0.04, r.right, r.bottom + dd * 0.06), dd / 2.0, dd / 2.0), br);
     br.SetColor(&col(1.0, 0.231, 0.188, 1.0));
     rt.FillRoundedRectangle(&comum::rr(r, dd / 2.0, dd / 2.0), br);
-    let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     br.SetColor(&col(1.0, 1.0, 1.0, 1.0));
     let tw_ = w_(&t);
-    rt.DrawText(&tw_, &tf, &rf(r.left, r.top - dd * 0.04, r.right, r.bottom - dd * 0.04), br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    let mut prev = Matrix3x2::default();
+    rt.GetTransform(&mut prev);
+    let m = Matrix3x2 { M11: sf, M12: 0.0, M21: 0.0, M22: sf, M31: bx, M32: by - dd * 0.04 };
+    rt.SetTransform(&(m * prev));
+    let (hw, hh) = (w / (2.0 * sf), dd / (2.0 * sf));
+    rt.DrawText(&tw_, &tf, &rf(-hw, -hh, hw, hh), br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    rt.SetTransform(&prev);
 }
 fn w_(s: &str) -> Vec<u16> {
     comum::w(s)
@@ -2078,21 +2168,27 @@ fn paint_v() {
     let k = sc();
     let strip = strip();
     let (w, h) = (strip.right - strip.left, strip.bottom - strip.top);
-    // janela justa no Dock; inteira (etiqueta e ampliação) só com o mouse em cima ou animando
-    let active = st.mouse_x >= 0.0 || st.dragging || st.resizing || st.press >= 0 || st.drop_hit >= 0 || animating();
+    let nw = anim::now();
+    let other_anim = non_bounce_animating(nw);
+    let bouncing = bounce_animating(nw);
+    let active = st.mouse_x >= 0.0 || st.dragging || st.resizing || st.press >= 0 || st.drop_hit >= 0 || other_anim || bouncing;
     let lbox = label_geom(if st.dragging { -1 } else { st.hover });
     let bgw = rect_to_win(st.bg);
     let mut want = RECT { left: (bgw.left * k).floor() as i32 - 2, top: (bgw.top * k).floor() as i32 - 2, right: (bgw.right * k).ceil() as i32 + 2, bottom: (bgw.bottom * k).ceil() as i32 + 2 };
     unsafe {
         if !st.icons.0.is_null() {
-            // o vidro do Dock (px da janela) para os menus não passarem por cima dele
             let u16_ = |v: i32| v.clamp(0, 0xFFFF) as usize;
             let pk = u16_(want.left) | u16_(want.top) << 16 | u16_(want.right) << 32 | u16_(want.bottom) << 48;
             let _ = SetPropW(st.icons, w!("WacOSDockVidro"), HANDLE(pk as *mut c_void));
         }
     }
-    let poofing = st.poof.t0 > 0.0 && anim::now() - st.poof.t0 < POOF_MS;
-    if active && (!vert() || st.dragging || st.resizing || poofing) {
+    let poofing = st.poof.t0 > 0.0 && nw - st.poof.t0 < POOF_MS;
+    let only_bouncing = bouncing && st.mouse_x < 0.0 && !st.dragging && !st.resizing && st.press < 0 && st.drop_hit < 0 && !other_anim;
+    if only_bouncing {
+        let head = st.tile * 0.75 + 20.0;
+        let a = rect_to_win(rf(st.bg.left - 12.0, st.bg.top - head, st.bg.right + 12.0, st.bg.bottom + 2.0));
+        want = RECT { left: (a.left * k).floor() as i32, top: (a.top * k).floor() as i32, right: (a.right * k).ceil() as i32, bottom: (a.bottom * k).ceil() as i32 };
+    } else if active && (!vert() || st.dragging || st.resizing || poofing) {
         want = RECT { left: 0, top: 0, right: w, bottom: h };
     } else if active {
         let head = (if st.magnify { st.large - st.tile } else { 0.0 }).max(st.tile * 0.7) + 8.0;
@@ -2147,7 +2243,7 @@ fn paint_v() {
             // a janela fica sempre com a faixa inteira; só a região (onde ela recebe o mouse) muda
             let first = st.win.right <= st.win.left || st.win.bottom <= st.win.top;
             st.win = want;
-            SetWindowRgn(st.icons, CreateRectRgn(want.left, want.top, want.right, want.bottom), true);
+            SetWindowRgn(st.icons, CreateRectRgn(want.left, want.top, want.right, want.bottom), false);
             let mut cur = RECT::default();
             let _ = GetWindowRect(st.icons, &mut cur);
             if first || cur != strip || !IsWindowVisible(st.icons).as_bool() {
@@ -3554,7 +3650,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             crate::neve::dock_passo(dt, st.bg.bottom + 8.0); // os flocos que caem da ponta do Dock
             let an = animating();
-            paint();
+            paint_v();
             if !an && !st.autohide {
                 ui::frame_clock(st.icons, WM_DOCKFRAME, false);
             } else if !an && st.autohide && st.reveal == if st.hidden { 0.0 } else { 1.0 } {
@@ -3699,31 +3795,50 @@ fn read_settings() {
     st.custom_icon.clear();
     fit_tile();
 }
-/// chegou ou saiu notificação: redesenha os badges (o número subiu: o ícone dá um pulo)
+pub fn start_bounce() {
+    each(start_bounce_v);
+}
+fn start_bounce_v() {
+    if !d().icons.0.is_null() && animating() {
+        ui::frame_clock(d().icons, WM_DOCKFRAME, true);
+    }
+}
 pub fn badges_changed() {
-    each(badges_changed_v); // PR #355: em todos os Docks
+    each(badges_changed_v);
 }
 fn badges_changed_v() {
-    let mut any = false;
+    let mut any_bounce = false;
+    let mut any_change = false;
+    let now = anim::now();
+    let bounce_on = shell::setting("pulo_notificacao", "1") == "1";
     for a in apps::list().iter() {
         let n = badge_count(a);
-        if let Some(&f) = d().last_badge.get(&a.id) {
-            if n > f && shell::setting("pulo_notificacao", "1") == "1" {
-                d().nudge.insert(a.id.clone(), unsafe { GetTickCount() });
-                any = true;
+        match d().last_badge.get(&a.id).copied() {
+            Some(f) => {
+                if n != f {
+                    any_change = true;
+                }
+                if n > f && bounce_on {
+                    d().nudge.insert(a.id.clone(), now);
+                    any_bounce = true;
+                }
+            }
+            None => {
+                if n > 0 {
+                    any_change = true;
+                }
             }
         }
         d().last_badge.insert(a.id.clone(), n);
     }
-    if any {
+    if any_bounce {
         ui::frame_clock(d().icons, WM_DOCKFRAME, true);
-    }
-    if !d().icons.0.is_null() {
-        paint();
+    } else if any_change && !d().icons.0.is_null() {
+        paint_v();
     }
 }
 pub fn icons_changed() {
-    each(icons_changed_v); // PR #355: em todos os Docks
+    each(icons_changed_v);
 }
 fn icons_changed_v() {
     clear_icons_v();
@@ -3731,7 +3846,16 @@ fn icons_changed_v() {
         build_items();
     }
     if !d().icons.0.is_null() {
-        paint();
+        paint_v();
+    }
+}
+fn evict_icons_v(ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    d().bmps.retain(|k, _| !ids.iter().any(|id| k.ends_with(&format!(":{id}"))));
+    for id in ids {
+        d().custom_icon.remove(id);
     }
 }
 fn clear_icons_v() {
@@ -3974,13 +4098,11 @@ pub fn update() {
     each(update_v); // PR #355: em todos os Docks
 }
 
-pub fn apps_changed(clear_icons: bool) {
+pub fn apps_changed(dirty_icons: &[String]) {
     let views = views();
     for &view in &views {
         let _view = UseView::new(view);
-        if clear_icons {
-            clear_icons_v();
-        }
+        evict_icons_v(dirty_icons);
         if d().built_once {
             build_items();
         }
@@ -4026,7 +4148,9 @@ fn update_v() {
     redraw_updated_v();
 }
 fn redraw_updated_v() {
-    d().last_frame = 0.0;
+    if anim::now() - d().last_frame >= 100.0 {
+        d().last_frame = 0.0;
+    }
     if animating() {
         ui::frame_clock(d().icons, WM_DOCKFRAME, true);
     }
@@ -4178,5 +4302,88 @@ mod dock_physics_tests {
         assert!(mag_curve_with(1.5, false).abs() < 1e-6);
         assert!((mag_curve_with(-0.3, false) - mag_curve_with(0.3, false)).abs() < 1e-6);
         assert!((mag_curve_with(0.25, true) - mag_falloff(0.25)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bounce_hop_never_wraps_negative_elapsed_time() {
+        assert_eq!(bounce_hop(-15.0, HOP_MS), 0.0);
+        assert_eq!(bounce_hop(0.0, HOP_MS), 0.0);
+        assert!((bounce_hop(HOP_MS * 0.5, HOP_MS) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn attention_bounce_stays_active_until_final_landing_and_lands_at_zero() {
+        let mut app = App { id: "app:chat".into(), attention_at: 1000.0, ..Default::default() };
+        let mut tail = HashMap::new();
+        let mut nudge = HashMap::new();
+
+        let at_1800 = 1000.0 + 1800.0;
+        assert!(bounce_animating_at(std::slice::from_ref(&app), at_1800, true, &tail, &nudge));
+        let dy_1800 = bounce_offset_with(&app, at_1800, 54.0, true, &mut tail, &mut nudge);
+        assert!(dy_1800 < -5.0, "expected mid-hop at 1800 ms, got {dy_1800}");
+
+        let at_1855 = 1000.0 + 1855.0;
+        assert!(bounce_animating_at(std::slice::from_ref(&app), at_1855, true, &tail, &nudge));
+        let _ = bounce_offset_with(&app, at_1855, 54.0, true, &mut tail, &mut nudge);
+
+        let at_1860 = 1000.0 + ATTENTION_BOUNCE_MS;
+        assert!(!bounce_animating_at(std::slice::from_ref(&app), at_1860, true, &tail, &nudge));
+        let dy_1860 = bounce_offset_with(&app, at_1860, 54.0, true, &mut tail, &mut nudge);
+        assert_eq!(dy_1860, 0.0);
+        app.attention_at = 0.0;
+        assert!(!bounce_animating_at(std::slice::from_ref(&app), at_1860, true, &tail, &nudge));
+    }
+
+    #[test]
+    fn launch_bounce_cleared_mid_hop_finishes_smoothly_to_ground() {
+        let mut app = App { id: "app:launch".into(), launched_at: 500.0, ..Default::default() };
+        let mut tail = HashMap::new();
+        let mut nudge = HashMap::new();
+
+        let peak = 500.0 + HOP_MS * 0.5;
+        let dy_peak = bounce_offset_with(&app, peak, 54.0, true, &mut tail, &mut nudge);
+        assert!((dy_peak + 27.0).abs() < 1e-4);
+
+        app.launched_at = 0.0;
+        let falling = 500.0 + HOP_MS * 0.75;
+        assert!(bounce_animating_at(std::slice::from_ref(&app), falling, true, &tail, &mut nudge));
+        let dy_fall = bounce_offset_with(&app, falling, 54.0, true, &mut tail, &mut nudge);
+        assert!(dy_fall < -10.0 && dy_fall > dy_peak);
+
+        let landed = 500.0 + HOP_MS;
+        assert!(!bounce_animating_at(std::slice::from_ref(&app), landed, true, &tail, &nudge));
+        assert_eq!(bounce_offset_with(&app, landed, 54.0, true, &mut tail, &mut nudge), 0.0);
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn title_badge_parses_parenthesized_counts_without_allocating() {
+        assert_eq!(title_badge("(3) Discord"), 3);
+        assert_eq!(title_badge("(42) Inbox"), 42);
+        assert_eq!(title_badge("() Empty"), 0);
+        assert_eq!(title_badge("(abc) Text"), 0);
+        assert_eq!(title_badge("(12345) TooLong"), 0);
+        assert_eq!(title_badge("Normal Window"), 0);
+    }
+
+    #[test]
+    fn evict_icons_only_removes_targeted_app_entries() {
+        let _trava = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let st = d();
+        st.bmps.insert("padrao:app:keep".into(), None);
+        st.bmps.insert("proprio:app:keep".into(), None);
+        st.bmps.insert("padrao:app:changed".into(), None);
+        st.bmps.insert("proprio:app:changed".into(), None);
+        st.custom_icon.insert("app:keep".into(), false);
+        st.custom_icon.insert("app:changed".into(), false);
+
+        evict_icons_v(&["app:changed".into()]);
+
+        assert!(st.bmps.contains_key("padrao:app:keep"));
+        assert!(st.bmps.contains_key("proprio:app:keep"));
+        assert!(!st.bmps.contains_key("padrao:app:changed"));
+        assert!(!st.bmps.contains_key("proprio:app:changed"));
+        assert!(st.custom_icon.contains_key("app:keep"));
+        assert!(!st.custom_icon.contains_key("app:changed"));
     }
 }
